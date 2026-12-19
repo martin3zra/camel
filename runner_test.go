@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -259,6 +260,9 @@ down:
 }
 
 func TestRunnerMigrateDryRunRefusesMySQL(t *testing.T) {
+	if !slices.Contains(sql.Drivers(), "mysql") {
+		t.Skip("mysql driver not linked (camel_sqlite_only)")
+	}
 	dir := t.TempDir()
 	cfg := DefaultConfig()
 	cfg.DB.Driver = "mysql"

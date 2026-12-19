@@ -3,6 +3,7 @@ package camel
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -128,6 +129,16 @@ CREATE UNIQUE INDEX "posts_slug_uq" ON "posts" ("slug");
 	}
 	if len(down) != 0 {
 		t.Errorf("no down section: want 0 down statements, got %d", len(down))
+	}
+}
+
+func TestParseSQLFileSemicolonInCommentLine(t *testing.T) {
+	content := []byte("-- set elsewhere; not here\nCREATE TABLE a (id INTEGER);\n" +
+		"CREATE TABLE b (id INTEGER); -- trailing note\n")
+	up, _ := parseSQLFile(content)
+	want := []string{"CREATE TABLE a (id INTEGER);", "CREATE TABLE b (id INTEGER);"}
+	if !slices.Equal(up, want) {
+		t.Fatalf("up = %q, want %q", up, want)
 	}
 }
 
