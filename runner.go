@@ -3,16 +3,12 @@ package camel
 import (
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/lib/pq"
-	_ "github.com/microsoft/go-mssqldb"
-	_ "modernc.org/sqlite"
 )
 
 // schemaDumpFile is the migration filename written by camel dump --prune. It
@@ -23,6 +19,14 @@ type Runner struct {
 	Config Config
 	Dir    string
 	DB     *sql.DB
+
+	// FS, when set, is where migrations are read from instead of Dir on disk. Its root is the
+	// migrations directory itself (use fs.Sub on an embed.FS). Dump is not supported with an FS.
+	FS fs.FS
+
+	// ownsDB is true when NewRunner opened DB; Close then closes it. A caller-supplied handle
+	// (NewRunnerWithDB) stays open: its owner closes it.
+	ownsDB bool
 }
 
 type MigrationStatus struct {
@@ -36,11 +40,40 @@ func NewRunner(cfg Config, dir string) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Runner{Config: cfg, Dir: dir, DB: db}, nil
+	return &Runner{Config: cfg, Dir: dir, DB: db, ownsDB: true}, nil
+}
+
+// NewRunnerWithDB runs migrations on a database the caller already opened, reading them from fsys
+// (typically an embed.FS narrowed with fs.Sub). cfg.DB.Driver must name the dialect ("sqlite",
+// "postgres", ...); cfg.DB.Source is ignored. The runner never closes db.
+func NewRunnerWithDB(cfg Config, db *sql.DB, fsys fs.FS) (*Runner, error) {
+	if db == nil {
+		return nil, fmt.Errorf("camel: NewRunnerWithDB: nil *sql.DB")
+	}
+	if fsys == nil {
+		return nil, fmt.Errorf("camel: NewRunnerWithDB: nil fs.FS")
+	}
+	return &Runner{Config: cfg, DB: db, FS: fsys}, nil
+}
+
+// list returns the migrations from the FS when one is set, else from Dir.
+func (r *Runner) list() ([]Migration, error) {
+	if r.FS != nil {
+		return ListMigrationsFS(r.Config, r.FS)
+	}
+	return ListMigrations(r.Config, r.Dir)
+}
+
+// load reads one migration by file name from the FS or from Dir.
+func (r *Runner) load(name string) (Migration, error) {
+	if r.FS != nil {
+		return LoadMigrationFS(r.FS, name)
+	}
+	return LoadMigration(filepath.Join(r.Dir, r.Config.Migration.Directory, name))
 }
 
 func (r *Runner) Close() error {
-	if r.DB == nil {
+	if r.DB == nil || !r.ownsDB {
 		return nil
 	}
 	return r.DB.Close()
@@ -52,7 +85,7 @@ func (r *Runner) EnsureRepository() error {
 }
 
 func (r *Runner) Migrate(pretend bool) error {
-	migrations, err := ListMigrations(r.Config, r.Dir)
+	migrations, err := r.list()
 	if err != nil {
 		return err
 	}
@@ -134,7 +167,7 @@ func (r *Runner) MigrateDryRun() error {
 		return fmt.Errorf("dry-run is not supported on mysql: its DDL statements auto-commit, so a rolled-back transaction can't undo them — run against a disposable copy of the database with a real `camel migrate` instead")
 	}
 
-	migrations, err := ListMigrations(r.Config, r.Dir)
+	migrations, err := r.list()
 	if err != nil {
 		return err
 	}
@@ -215,8 +248,7 @@ func (r *Runner) Rollback(opts RollbackOptions) error {
 
 	targets := selectRollbackTargets(applied, opts)
 	for _, target := range targets {
-		path := filepath.Join(r.Dir, r.Config.Migration.Directory, target.Name)
-		migration, err := LoadMigration(path)
+		migration, err := r.load(target.Name)
 		if err != nil {
 			return err
 		}
@@ -274,11 +306,14 @@ func selectRollbackTargets(applied []AppliedMigration, opts RollbackOptions) []A
 // (so `camel migrate` on a fresh DB runs it automatically), and the tracking
 // table is reset so only the dump is recorded as applied.
 func (r *Runner) Dump(prune bool) error {
+	if r.FS != nil {
+		return fmt.Errorf("camel: Dump writes files and is not supported with an fs.FS runner")
+	}
 	if err := r.EnsureRepository(); err != nil {
 		return err
 	}
 
-	migrations, err := ListMigrations(r.Config, r.Dir)
+	migrations, err := r.list()
 	if err != nil {
 		return err
 	}
@@ -367,7 +402,7 @@ func (r *Runner) Status() ([]MigrationStatus, error) {
 	if err := r.EnsureRepository(); err != nil {
 		return nil, err
 	}
-	migrations, err := ListMigrations(r.Config, r.Dir)
+	migrations, err := r.list()
 	if err != nil {
 		return nil, err
 	}

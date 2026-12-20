@@ -3,6 +3,7 @@ package camel
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -76,7 +77,20 @@ func LoadMigration(path string) (Migration, error) {
 	if err != nil {
 		return Migration{}, err
 	}
+	return parseMigration(path, filepath.Base(path), content)
+}
 
+// LoadMigrationFS reads one migration file by name from fsys.
+func LoadMigrationFS(fsys fs.FS, name string) (Migration, error) {
+	content, err := fs.ReadFile(fsys, name)
+	if err != nil {
+		return Migration{}, err
+	}
+	return parseMigration(name, name, content)
+}
+
+func parseMigration(path, name string, content []byte) (Migration, error) {
+	var err error
 	var file MigrationFile
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".json":
@@ -95,7 +109,7 @@ func LoadMigration(path string) (Migration, error) {
 		return Migration{}, fmt.Errorf("parse migration %s: %w", path, err)
 	}
 
-	return Migration{Path: path, Name: filepath.Base(path), File: file}, nil
+	return Migration{Path: path, Name: name, File: file}, nil
 }
 
 // parseSQLFile parses a .sql migration file into up and down statement lists.
@@ -178,20 +192,27 @@ func splitOnGO(content string) []string {
 
 func splitOnSemicolon(content string) []string {
 	var stmts []string
-	for _, chunk := range strings.Split(content, ";") {
-		var lines []string
-		for _, line := range strings.Split(chunk, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "--") {
-				continue
-			}
-			lines = append(lines, line)
-		}
-		if stmt := strings.TrimSpace(strings.Join(lines, "\n")); stmt != "" {
+	// Drop comment lines before splitting, so a semicolon inside one does not end a statement, and again
+	// in each chunk, where a trailing comment ("...; -- note") has become a line of its own.
+	for _, chunk := range strings.Split(dropCommentLines(content), ";") {
+		if stmt := strings.TrimSpace(dropCommentLines(chunk)); stmt != "" {
 			stmts = append(stmts, stmt+";")
 		}
 	}
 	return stmts
+}
+
+// dropCommentLines removes blank lines and lines that hold only a "--" comment.
+func dropCommentLines(sql string) string {
+	var lines []string
+	for _, line := range strings.Split(sql, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func ListMigrations(cfg Config, dir string) ([]Migration, error) {
@@ -220,6 +241,42 @@ func ListMigrations(cfg Config, dir string) ([]Migration, error) {
 	migrations := make([]Migration, 0, len(paths))
 	for _, path := range paths {
 		migration, err := LoadMigration(path)
+		if err != nil {
+			return nil, err
+		}
+		migrations = append(migrations, migration)
+	}
+	return migrations, nil
+}
+
+// ListMigrationsFS is ListMigrations over an fs.FS whose root is the migrations directory.
+// It matches the configured pattern, .json when the pattern is .yaml, and always *.sql, sorted by name.
+func ListMigrationsFS(cfg Config, fsys fs.FS) ([]Migration, error) {
+	patterns := []string{cfg.Migration.Pattern}
+	if strings.HasSuffix(cfg.Migration.Pattern, ".yaml") {
+		patterns = append(patterns, strings.TrimSuffix(cfg.Migration.Pattern, ".yaml")+".json")
+	}
+	patterns = append(patterns, "*.sql")
+
+	seen := map[string]bool{}
+	var names []string
+	for _, p := range patterns {
+		matches, err := fs.Glob(fsys, p)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range matches {
+			if !seen[n] {
+				seen[n] = true
+				names = append(names, n)
+			}
+		}
+	}
+	sort.Strings(names)
+
+	migrations := make([]Migration, 0, len(names))
+	for _, n := range names {
+		migration, err := LoadMigrationFS(fsys, n)
 		if err != nil {
 			return nil, err
 		}
